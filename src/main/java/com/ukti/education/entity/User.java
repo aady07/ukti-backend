@@ -39,7 +39,11 @@ public class User {
     private UUID schoolUuid;  // FK to schools; for school_admin and students
 
     @Column(name = "user_type")
-    private String userType;  // 'individual' | 'school_admin' | 'student'
+    private String userType;  // 'individual' | 'school_admin' | 'student' | 'student_archived'
+
+    /** Set when a school admin archives a student (user_type becomes 'student_archived'); null otherwise. */
+    @Column(name = "archived_at")
+    private Instant archivedAt;
 
     @Column(name = "class_id")
     private UUID classId;  // FK to classes; for students only

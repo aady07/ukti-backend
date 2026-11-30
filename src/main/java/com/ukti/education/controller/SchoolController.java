@@ -30,6 +30,11 @@ import com.ukti.education.dto.SchoolProgressOverviewResponse;
 import com.ukti.education.dto.StudentModulesProgressResponse;
 import com.ukti.education.dto.StudentResponse;
 import com.ukti.education.dto.TeacherResponse;
+import com.ukti.education.dto.RenumberStudentsRequest;
+import com.ukti.education.dto.RestoreStudentRequest;
+import com.ukti.education.dto.UpdateStudentRequest;
+import com.ukti.education.service.StudentRosterException;
+import org.springframework.dao.DataIntegrityViolationException;
 import com.ukti.education.service.ModuleProgressAggregationService;
 import com.ukti.education.service.SchoolAuthService;
 import com.ukti.education.service.SchoolService;
@@ -214,6 +219,100 @@ public class SchoolController {
 
         List<StudentResponse> students = schoolService.listStudents(schoolId, classId);
         return ResponseEntity.ok(students);
+    }
+
+    // ---------------- Roster management (school admin only) ----------------
+
+    /** Active + archived students of a class. */
+    @GetMapping("/{schoolId}/classes/{classId}/roster")
+    public ResponseEntity<?> getRoster(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId) {
+        ResponseEntity<?> denied = requireSchoolAdmin(authorization, schoolId, "manage students");
+        if (denied != null) return denied;
+        return rosterCall(() -> schoolService.getRoster(schoolId, classId));
+    }
+
+    /** Edit a student's name and/or roll number. */
+    @PatchMapping("/{schoolId}/classes/{classId}/students/{studentId}")
+    public ResponseEntity<?> updateStudent(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId,
+            @PathVariable String studentId,
+            @Valid @RequestBody UpdateStudentRequest request) {
+        ResponseEntity<?> denied = requireSchoolAdmin(authorization, schoolId, "edit students");
+        if (denied != null) return denied;
+        return rosterCall(() -> schoolService.updateStudent(schoolId, classId, studentId, request));
+    }
+
+    /** Save several roll-number changes at once (swaps / reorders). All-or-nothing. */
+    @PostMapping("/{schoolId}/classes/{classId}/students/renumber")
+    public ResponseEntity<?> renumberStudents(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId,
+            @Valid @RequestBody RenumberStudentsRequest request) {
+        ResponseEntity<?> denied = requireSchoolAdmin(authorization, schoolId, "change roll numbers");
+        if (denied != null) return denied;
+        return rosterCall(() -> schoolService.renumberStudents(schoolId, classId, request));
+    }
+
+    /** Archive a student: hidden from the class, roll freed, progress kept. */
+    @PostMapping("/{schoolId}/classes/{classId}/students/{studentId}/archive")
+    public ResponseEntity<?> archiveStudent(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId,
+            @PathVariable String studentId) {
+        ResponseEntity<?> denied = requireSchoolAdmin(authorization, schoolId, "archive students");
+        if (denied != null) return denied;
+        return rosterCall(() -> schoolService.archiveStudent(schoolId, classId, studentId));
+    }
+
+    /** Restore an archived student (optional body: { "rollNumber": "12" }). */
+    @PostMapping("/{schoolId}/classes/{classId}/students/{studentId}/restore")
+    public ResponseEntity<?> restoreStudent(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId,
+            @PathVariable String studentId,
+            @Valid @RequestBody(required = false) RestoreStudentRequest request) {
+        ResponseEntity<?> denied = requireSchoolAdmin(authorization, schoolId, "restore students");
+        if (denied != null) return denied;
+        return rosterCall(() -> schoolService.restoreStudent(schoolId, classId, studentId, request));
+    }
+
+    /** Null when the caller is this school's admin; otherwise the 401/403 response to return. */
+    private ResponseEntity<?> requireSchoolAdmin(String authorization, UUID schoolId, String action) {
+        Optional<SchoolAuthService.SchoolAuthContext> auth = schoolAuthService.resolveSchoolAuth(authorization);
+        if (auth.isEmpty() || !auth.get().schoolId().equals(schoolId)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new UserController.ErrorResponse("UNAUTHORIZED", "Valid school admin JWT required"));
+        }
+        if (auth.get().isTeacher()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new UserController.ErrorResponse("FORBIDDEN", "Only school admin can " + action));
+        }
+        return null;
+    }
+
+    private ResponseEntity<?> rosterCall(java.util.function.Supplier<?> action) {
+        try {
+            return ResponseEntity.ok(action.get());
+        } catch (StudentRosterException e) {
+            HttpStatus status = switch (e.getCode()) {
+                case "NOT_FOUND" -> HttpStatus.NOT_FOUND;
+                case "ROLL_TAKEN" -> HttpStatus.CONFLICT;
+                default -> HttpStatus.BAD_REQUEST;
+            };
+            return ResponseEntity.status(status).body(new UserController.ErrorResponse(e.getCode(), e.getMessage()));
+        } catch (DataIntegrityViolationException e) {
+            log.warn("Roster change rejected by database constraint: {}", e.getMostSpecificCause().getMessage());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(new UserController.ErrorResponse("ROLL_TAKEN",
+                    "Could not save: old class records still use one of these roll numbers. Nothing was changed."));
+        }
     }
 
     @GetMapping("/{schoolId}/teachers")
