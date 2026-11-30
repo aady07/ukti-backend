@@ -37,6 +37,12 @@ import java.util.stream.Collectors;
 public class SchoolService {
 
     private static final String USER_TYPE_STUDENT = "student";
+    /** Archived students keep their row (and all progress) but drop out of every 'student' lookup. */
+    private static final String USER_TYPE_STUDENT_ARCHIVED = "student_archived";
+    /** Class-run rows of an archived student hold this instead of a real roll, so the roll can be reused. */
+    private static final String ARCHIVED_ROLL_PREFIX = "archived:";
+    /** Interim roll used while several rolls move at once (swaps / chains) under unique constraints. */
+    private static final String TEMP_ROLL_PREFIX = "tmp:";
 
     private final SchoolClassRepository schoolClassRepository;
     private final UserRepository userRepository;
@@ -45,6 +51,10 @@ public class SchoolService {
     private final ActivityLogicalCompletionService activityLogicalCompletionService;
     private final com.ukti.education.repository.TeacherRepository teacherRepository;
     private final com.ukti.education.repository.TeacherClassRepository teacherClassRepository;
+    private final com.ukti.education.repository.StudentActivityProgressRepository studentActivityProgressRepository;
+    private final com.ukti.education.repository.StudentSectionProgressRepository studentSectionProgressRepository;
+    private final com.ukti.education.repository.ActivityEngagementSessionRepository activityEngagementSessionRepository;
+    private final com.ukti.education.repository.ClassModuleRunRepository classModuleRunRepository;
 
     public List<ClassResponse> listClasses(UUID schoolId) {
         List<SchoolClass> classes = schoolClassRepository.findBySchoolIdOrderByName(schoolId);
@@ -266,7 +276,10 @@ public class SchoolService {
     }
 
     public List<StudentResponse> listStudents(UUID schoolId, UUID classId) {
-        List<User> students = userRepository.findBySchoolUuidAndClassIdAndUserTypeOrderByRollNumber(schoolId, classId, USER_TYPE_STUDENT);
+        List<User> students = new ArrayList<>(
+                userRepository.findBySchoolUuidAndClassIdAndUserTypeOrderByRollNumber(schoolId, classId, USER_TYPE_STUDENT));
+        // DB order is text (1, 10, 2…) — present rolls in number order (1, 2, … 10).
+        students.sort((a, b) -> compareRollNumbers(a.getRollNumber(), b.getRollNumber()));
         List<StudentResponse> result = new ArrayList<>();
         for (User s : students) {
             result.add(StudentResponse.builder()
@@ -276,6 +289,270 @@ public class SchoolService {
                     .build());
         }
         return result;
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // Roster management (school admin): edit, renumber, archive, restore.
+    // Progress in user_activity_progress is keyed by the student's id, so it never moves.
+    // Class-run tables (student_activity_progress, student_section_progress, activity_engagement_session)
+    // store the roll as text and are kept in step here, inside the same transaction.
+    // ------------------------------------------------------------------------------------------------
+
+    /** Natural roll order: numbers numerically (2 before 10), then any non-numeric rolls alphabetically. */
+    public static int compareRollNumbers(String a, String b) {
+        String x = a == null ? "" : a.trim();
+        String y = b == null ? "" : b.trim();
+        boolean xNum = x.matches("\\d{1,9}");
+        boolean yNum = y.matches("\\d{1,9}");
+        if (xNum && yNum) return Integer.compare(Integer.parseInt(x), Integer.parseInt(y));
+        if (xNum) return -1;
+        if (yNum) return 1;
+        return x.compareToIgnoreCase(y);
+    }
+
+    public List<StudentResponse> listArchivedStudents(UUID schoolId, UUID classId) {
+        List<User> archived = new ArrayList<>(
+                userRepository.findBySchoolUuidAndClassIdAndUserType(schoolId, classId, USER_TYPE_STUDENT_ARCHIVED));
+        archived.sort(java.util.Comparator.comparing(User::getArchivedAt,
+                java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder())));
+        List<StudentResponse> result = new ArrayList<>();
+        for (User s : archived) {
+            result.add(StudentResponse.builder()
+                    .id(s.getId().toString())
+                    .rollNumber(s.getRollNumber())
+                    .name(s.getDisplayName())
+                    .archivedAt(s.getArchivedAt() != null ? s.getArchivedAt().toString() : null)
+                    .build());
+        }
+        return result;
+    }
+
+    public com.ukti.education.dto.ClassRosterResponse getRoster(UUID schoolId, UUID classId) {
+        requireClassInSchool(schoolId, classId);
+        return com.ukti.education.dto.ClassRosterResponse.builder()
+                .students(listStudents(schoolId, classId))
+                .archived(listArchivedStudents(schoolId, classId))
+                .build();
+    }
+
+    /** Change a student's name and/or roll number. */
+    @Transactional
+    public com.ukti.education.dto.ClassRosterResponse updateStudent(
+            UUID schoolId, UUID classId, String studentId, com.ukti.education.dto.UpdateStudentRequest request) {
+        requireClassInSchool(schoolId, classId);
+        User student = loadStudent(schoolId, classId, studentId, USER_TYPE_STUDENT);
+
+        if (request.getName() != null) {
+            String name = request.getName().trim();
+            if (name.isEmpty()) {
+                throw new StudentRosterException("BAD_REQUEST", "Name can't be empty.");
+            }
+            if (!name.equals(student.getDisplayName())) {
+                student.setDisplayName(name);
+                userRepository.save(student);
+            }
+        }
+        if (request.getRollNumber() != null) {
+            String roll = normalizeRoll(request.getRollNumber());
+            if (!roll.equals(student.getRollNumber())) {
+                java.util.Map<UUID, String> change = new java.util.LinkedHashMap<>();
+                change.put(student.getId(), roll);
+                applyRollChanges(schoolId, classId, change);
+            }
+        }
+        return getRoster(schoolId, classId);
+    }
+
+    /** Apply several roll changes together (swaps and chains allowed). All-or-nothing. */
+    @Transactional
+    public com.ukti.education.dto.ClassRosterResponse renumberStudents(
+            UUID schoolId, UUID classId, com.ukti.education.dto.RenumberStudentsRequest request) {
+        requireClassInSchool(schoolId, classId);
+        java.util.Map<UUID, String> changes = new java.util.LinkedHashMap<>();
+        for (com.ukti.education.dto.RenumberStudentsRequest.Change c : request.getChanges()) {
+            UUID id = parseStudentId(c.getStudentId());
+            String roll = normalizeRoll(c.getRollNumber());
+            String previous = changes.put(id, roll);
+            if (previous != null && !previous.equals(roll)) {
+                throw new StudentRosterException("BAD_REQUEST", "The same student was given two different roll numbers.");
+            }
+        }
+        applyRollChanges(schoolId, classId, changes);
+        return getRoster(schoolId, classId);
+    }
+
+    /** Archive: hide from the class, free the roll, keep all progress (restorable). */
+    @Transactional
+    public com.ukti.education.dto.ClassRosterResponse archiveStudent(UUID schoolId, UUID classId, String studentId) {
+        requireClassInSchool(schoolId, classId);
+        User student = loadStudent(schoolId, classId, studentId, USER_TYPE_STUDENT);
+        UUID id = student.getId();
+        String oldRoll = student.getRollNumber();
+
+        setClassRunRoll(id, ARCHIVED_ROLL_PREFIX + id);
+        for (com.ukti.education.entity.ClassModuleRun run : classModuleRunRepository.findBySchoolIdAndClassId(schoolId, classId)) {
+            if (oldRoll != null && oldRoll.equals(run.getLastRollNumber())) {
+                run.setLastRollNumber(null);
+                classModuleRunRepository.save(run);
+            }
+        }
+        User fresh = userRepository.findById(id)
+                .orElseThrow(() -> new StudentRosterException("NOT_FOUND", "Student not found."));
+        fresh.setUserType(USER_TYPE_STUDENT_ARCHIVED);
+        fresh.setArchivedAt(java.time.Instant.now());
+        userRepository.save(fresh);
+        log.info("Archived student {} (roll {}) in class {}", id, oldRoll, classId);
+        return getRoster(schoolId, classId);
+    }
+
+    /** Restore an archived student, on their old roll or on the roll given. */
+    @Transactional
+    public com.ukti.education.dto.ClassRosterResponse restoreStudent(
+            UUID schoolId, UUID classId, String studentId, com.ukti.education.dto.RestoreStudentRequest request) {
+        requireClassInSchool(schoolId, classId);
+        User student = loadStudent(schoolId, classId, studentId, USER_TYPE_STUDENT_ARCHIVED);
+        String requested = request != null ? request.getRollNumber() : null;
+        String roll = normalizeRoll(requested != null && !requested.isBlank() ? requested : student.getRollNumber());
+
+        for (User other : userRepository.findBySchoolUuidAndClassIdAndUserType(schoolId, classId, USER_TYPE_STUDENT)) {
+            if (roll.equals(other.getRollNumber())) {
+                throw new StudentRosterException("ROLL_TAKEN", String.format(
+                        "Roll %s is now used by %s. Choose another roll number to restore %s.",
+                        roll, displayName(other), displayName(student)));
+            }
+        }
+        UUID id = student.getId();
+        setClassRunRoll(id, roll);
+        User fresh = userRepository.findById(id)
+                .orElseThrow(() -> new StudentRosterException("NOT_FOUND", "Student not found."));
+        fresh.setUserType(USER_TYPE_STUDENT);
+        fresh.setArchivedAt(null);
+        fresh.setRollNumber(roll);
+        userRepository.save(fresh);
+        log.info("Restored student {} on roll {} in class {}", id, roll, classId);
+        return getRoster(schoolId, classId);
+    }
+
+    /**
+     * Validate and apply roll moves for active students of a class. Class-run rows move in two phases
+     * (first to a temporary roll, then to the final roll) so swaps never trip the unique constraints.
+     */
+    private void applyRollChanges(UUID schoolId, UUID classId, java.util.Map<UUID, String> requested) {
+        List<User> active = userRepository.findBySchoolUuidAndClassIdAndUserType(schoolId, classId, USER_TYPE_STUDENT);
+        java.util.Map<UUID, User> byId = new java.util.HashMap<>();
+        for (User u : active) byId.put(u.getId(), u);
+
+        java.util.Map<UUID, String> moves = new java.util.LinkedHashMap<>();
+        for (java.util.Map.Entry<UUID, String> e : requested.entrySet()) {
+            User u = byId.get(e.getKey());
+            if (u == null) {
+                throw new StudentRosterException("NOT_FOUND", "A student in this change is not in this class (or is archived).");
+            }
+            if (!e.getValue().equals(u.getRollNumber())) moves.put(e.getKey(), e.getValue());
+        }
+        if (moves.isEmpty()) return;
+
+        // Final roll of every active student; a clash is only reported if it involves someone being moved.
+        java.util.Map<String, List<User>> byFinalRoll = new java.util.HashMap<>();
+        for (User u : active) {
+            String finalRoll = moves.getOrDefault(u.getId(), u.getRollNumber());
+            byFinalRoll.computeIfAbsent(finalRoll, k -> new ArrayList<>()).add(u);
+        }
+        for (java.util.Map.Entry<String, List<User>> e : byFinalRoll.entrySet()) {
+            List<User> holders = e.getValue();
+            if (holders.size() < 2) continue;
+            boolean involvesMove = holders.stream().anyMatch(u -> moves.containsKey(u.getId()));
+            if (!involvesMove) continue;
+            List<User> staying = holders.stream().filter(u -> !moves.containsKey(u.getId())).toList();
+            if (staying.size() == 1) {
+                throw new StudentRosterException("ROLL_TAKEN", String.format(
+                        "Roll %s is already used by %s.", e.getKey(), displayName(staying.get(0))));
+            }
+            throw new StudentRosterException("ROLL_TAKEN", String.format(
+                    "Roll %s would be given to more than one student (%s).", e.getKey(),
+                    holders.stream().map(this::displayName).collect(Collectors.joining(", "))));
+        }
+
+        java.util.Map<String, String> oldToNew = new java.util.HashMap<>();
+        for (java.util.Map.Entry<UUID, String> e : moves.entrySet()) {
+            String old = byId.get(e.getKey()).getRollNumber();
+            if (old != null) oldToNew.put(old, e.getValue());
+        }
+
+        // Phase 1: park every moving student's class-run rows on a unique temporary roll.
+        for (UUID id : moves.keySet()) setClassRunRoll(id, TEMP_ROLL_PREFIX + id);
+        // Phase 2: final rolls.
+        for (java.util.Map.Entry<UUID, String> e : moves.entrySet()) setClassRunRoll(e.getKey(), e.getValue());
+
+        // "Last roll" hint on the class's module runs follows the student.
+        for (com.ukti.education.entity.ClassModuleRun run : classModuleRunRepository.findBySchoolIdAndClassId(schoolId, classId)) {
+            String last = run.getLastRollNumber();
+            if (last != null && oldToNew.containsKey(last)) {
+                run.setLastRollNumber(oldToNew.get(last));
+                classModuleRunRepository.save(run);
+            }
+        }
+
+        // Student records (reloaded: the bulk updates above cleared the persistence context).
+        for (java.util.Map.Entry<UUID, String> e : moves.entrySet()) {
+            User u = userRepository.findById(e.getKey())
+                    .orElseThrow(() -> new StudentRosterException("NOT_FOUND", "Student not found."));
+            u.setRollNumber(e.getValue());
+            userRepository.save(u);
+        }
+        log.info("Changed {} roll number(s) in class {}: {}", moves.size(), classId, oldToNew);
+    }
+
+    private void setClassRunRoll(UUID studentId, String roll) {
+        studentActivityProgressRepository.updateRollNumberForStudent(studentId, roll);
+        studentSectionProgressRepository.updateRollNumberForStudent(studentId, roll);
+        activityEngagementSessionRepository.updateRollNumberForUser(studentId, roll);
+    }
+
+    private void requireClassInSchool(UUID schoolId, UUID classId) {
+        Optional<SchoolClass> cls = schoolClassRepository.findById(classId);
+        if (cls.isEmpty() || !schoolId.equals(cls.get().getSchoolId())) {
+            throw new StudentRosterException("NOT_FOUND", "Class not found in this school.");
+        }
+    }
+
+    private User loadStudent(UUID schoolId, UUID classId, String studentId, String userType) {
+        UUID id = parseStudentId(studentId);
+        User u = userRepository.findById(id).orElse(null);
+        if (u == null || !schoolId.equals(u.getSchoolUuid()) || !classId.equals(u.getClassId())
+                || !userType.equals(u.getUserType())) {
+            throw new StudentRosterException("NOT_FOUND", USER_TYPE_STUDENT_ARCHIVED.equals(userType)
+                    ? "Archived student not found in this class."
+                    : "Student not found in this class.");
+        }
+        return u;
+    }
+
+    private UUID parseStudentId(String studentId) {
+        try {
+            return UUID.fromString(studentId == null ? "" : studentId.trim());
+        } catch (IllegalArgumentException e) {
+            throw new StudentRosterException("NOT_FOUND", "Student not found.");
+        }
+    }
+
+    private String normalizeRoll(String raw) {
+        String roll = raw == null ? "" : raw.trim();
+        if (roll.isEmpty()) {
+            throw new StudentRosterException("BAD_REQUEST", "Roll number can't be empty.");
+        }
+        if (roll.length() > 20) {
+            throw new StudentRosterException("BAD_REQUEST", "Roll number must be at most 20 characters.");
+        }
+        if (roll.contains(":")) {
+            throw new StudentRosterException("BAD_REQUEST", "Roll number can't contain ':'.");
+        }
+        return roll;
+    }
+
+    private String displayName(User u) {
+        String name = u.getDisplayName();
+        return name != null && !name.isBlank() ? name.trim() : "roll " + u.getRollNumber();
     }
 
     /**

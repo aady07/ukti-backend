@@ -33,4 +33,6 @@ public interface UserRepository extends JpaRepository<User, UUID> {
     long countBySchoolUuidAndUserType(UUID schoolUuid, String userType);
 
     List<User> findBySchoolUuidAndUserTypeOrderByEmail(UUID schoolUuid, String userType);
+
+    List<User> findBySchoolUuidAndClassIdAndUserType(UUID schoolUuid, UUID classId, String userType);
 }
