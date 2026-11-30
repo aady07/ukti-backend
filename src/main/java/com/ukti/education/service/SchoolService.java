@@ -389,7 +389,9 @@ public class SchoolService {
         UUID id = student.getId();
         String oldRoll = student.getRollNumber();
 
-        setClassRunRoll(id, ARCHIVED_ROLL_PREFIX + id);
+        List<UUID> runIds = classRunIds(schoolId, classId);
+        moveRunRoll(runIds, oldRoll, ARCHIVED_ROLL_PREFIX + id);
+        activityEngagementSessionRepository.updateRollNumberForUser(id, ARCHIVED_ROLL_PREFIX + id);
         for (com.ukti.education.entity.ClassModuleRun run : classModuleRunRepository.findBySchoolIdAndClassId(schoolId, classId)) {
             if (oldRoll != null && oldRoll.equals(run.getLastRollNumber())) {
                 run.setLastRollNumber(null);
@@ -422,7 +424,10 @@ public class SchoolService {
             }
         }
         UUID id = student.getId();
-        setClassRunRoll(id, roll);
+        List<UUID> runIds = classRunIds(schoolId, classId);
+        orphanRunRoll(runIds, roll); // leftover rows on the target roll belong to nobody active
+        moveRunRoll(runIds, ARCHIVED_ROLL_PREFIX + id, roll);
+        activityEngagementSessionRepository.updateRollNumberForUser(id, roll);
         User fresh = userRepository.findById(id)
                 .orElseThrow(() -> new StudentRosterException("NOT_FOUND", "Student not found."));
         fresh.setUserType(USER_TYPE_STUDENT);
@@ -479,10 +484,23 @@ public class SchoolService {
             if (old != null) oldToNew.put(old, e.getValue());
         }
 
-        // Phase 1: park every moving student's class-run rows on a unique temporary roll.
-        for (UUID id : moves.keySet()) setClassRunRoll(id, TEMP_ROLL_PREFIX + id);
-        // Phase 2: final rolls.
-        for (java.util.Map.Entry<UUID, String> e : moves.entrySet()) setClassRunRoll(e.getKey(), e.getValue());
+        // Class-run rows are read by roll (not by student id), so they move by roll, inside this class's runs.
+        List<UUID> runIds = classRunIds(schoolId, classId);
+        java.util.Set<String> vacated = new java.util.HashSet<>(oldToNew.keySet());
+        // Phase 0: a target roll that no moving student is leaving may still hold leftover rows
+        // (deleted / renumbered-by-hand students) — park them so the roll is free.
+        for (String target : moves.values()) {
+            if (!vacated.contains(target)) orphanRunRoll(runIds, target);
+        }
+        // Phase 1: each moving student's rows → a unique temporary roll (so swaps never collide).
+        for (java.util.Map.Entry<UUID, String> e : moves.entrySet()) {
+            moveRunRoll(runIds, byId.get(e.getKey()).getRollNumber(), TEMP_ROLL_PREFIX + e.getKey());
+        }
+        // Phase 2: temporary → final roll.
+        for (java.util.Map.Entry<UUID, String> e : moves.entrySet()) {
+            moveRunRoll(runIds, TEMP_ROLL_PREFIX + e.getKey(), e.getValue());
+            activityEngagementSessionRepository.updateRollNumberForUser(e.getKey(), e.getValue());
+        }
 
         // "Last roll" hint on the class's module runs follows the student.
         for (com.ukti.education.entity.ClassModuleRun run : classModuleRunRepository.findBySchoolIdAndClassId(schoolId, classId)) {
@@ -503,10 +521,25 @@ public class SchoolService {
         log.info("Changed {} roll number(s) in class {}: {}", moves.size(), classId, oldToNew);
     }
 
-    private void setClassRunRoll(UUID studentId, String roll) {
-        studentActivityProgressRepository.updateRollNumberForStudent(studentId, roll);
-        studentSectionProgressRepository.updateRollNumberForStudent(studentId, roll);
-        activityEngagementSessionRepository.updateRollNumberForUser(studentId, roll);
+    private List<UUID> classRunIds(UUID schoolId, UUID classId) {
+        return classModuleRunRepository.findBySchoolIdAndClassId(schoolId, classId).stream()
+                .map(com.ukti.education.entity.ClassModuleRun::getId)
+                .toList();
+    }
+
+    /** Move every class-run row on {@code fromRoll} (within these runs) to {@code toRoll}. */
+    private void moveRunRoll(List<UUID> runIds, String fromRoll, String toRoll) {
+        if (runIds.isEmpty() || fromRoll == null || fromRoll.equals(toRoll)) return;
+        studentActivityProgressRepository.moveRoll(runIds, fromRoll, toRoll);
+        studentSectionProgressRepository.moveRoll(runIds, fromRoll, toRoll);
+    }
+
+    /** Park leftover class-run rows on a roll that no active student holds (each row gets a unique value). */
+    private void orphanRunRoll(List<UUID> runIds, String roll) {
+        if (runIds.isEmpty() || roll == null) return;
+        int a = studentActivityProgressRepository.orphanRoll(runIds, roll);
+        int b = studentSectionProgressRepository.orphanRoll(runIds, roll);
+        if (a + b > 0) log.info("Parked {} leftover class-run row(s) that were on roll {}", a + b, roll);
     }
 
     private void requireClassInSchool(UUID schoolId, UUID classId) {
