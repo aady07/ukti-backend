@@ -25,8 +25,13 @@ public interface StudentSectionProgressRepository extends JpaRepository<StudentS
 
     List<StudentSectionProgress> findByRunIdAndSectionId(UUID runId, String sectionId);
 
-    /** Roster changes: every class-run section row of one student carries the new roll. */
+    /** Roster changes: move one roll's class-run rows (within the given runs of a class) to another roll. */
     @Modifying(flushAutomatically = true, clearAutomatically = true)
-    @Query("UPDATE StudentSectionProgress p SET p.rollNumber = :rollNumber WHERE p.studentUserId = :studentUserId")
-    int updateRollNumberForStudent(@Param("studentUserId") UUID studentUserId, @Param("rollNumber") String rollNumber);
+    @Query("UPDATE StudentSectionProgress p SET p.rollNumber = :toRoll WHERE p.runId IN :runIds AND p.rollNumber = :fromRoll")
+    int moveRoll(@Param("runIds") List<UUID> runIds, @Param("fromRoll") String fromRoll, @Param("toRoll") String toRoll);
+
+    /** Roster changes: park leftover rows on a roll nobody holds, so the roll can be reused (unique per row). */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("UPDATE StudentSectionProgress p SET p.rollNumber = CONCAT('orphan:', CAST(p.id AS String)) WHERE p.runId IN :runIds AND p.rollNumber = :roll")
+    int orphanRoll(@Param("runIds") List<UUID> runIds, @Param("roll") String roll);
 }
