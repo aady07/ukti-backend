@@ -20,6 +20,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.ukti.education.dto.AddStudentsRequest;
 import com.ukti.education.dto.AddStudentsResponse;
 import com.ukti.education.dto.AddTeacherRequest;
+import com.ukti.education.dto.BaselineDtos;
 import com.ukti.education.dto.ClassCreateRequest;
 import com.ukti.education.dto.ClassLeaderboardResponse;
 import com.ukti.education.dto.ClassModulesProgressResponse;
@@ -35,6 +36,7 @@ import com.ukti.education.dto.RestoreStudentRequest;
 import com.ukti.education.dto.UpdateStudentRequest;
 import com.ukti.education.service.StudentRosterException;
 import org.springframework.dao.DataIntegrityViolationException;
+import com.ukti.education.service.BaselineAttemptService;
 import com.ukti.education.service.ModuleProgressAggregationService;
 import com.ukti.education.service.SchoolAuthService;
 import com.ukti.education.service.SchoolService;
@@ -52,6 +54,7 @@ public class SchoolController {
     private final SchoolAuthService schoolAuthService;
     private final SchoolService schoolService;
     private final ModuleProgressAggregationService moduleProgressAggregationService;
+    private final BaselineAttemptService baselineAttemptService;
 
     @GetMapping("/{schoolId}/classes")
     public ResponseEntity<?> listClasses(
@@ -479,5 +482,85 @@ public class SchoolController {
 
         ClassModulesProgressResponse response = moduleProgressAggregationService.getClassModuleProgress(schoolId, classId);
         return ResponseEntity.ok(response);
+    }
+
+    /**
+     * Record one baseline assessment attempt for a roll. Attempts are append-only (never overwritten).
+     */
+    @PostMapping("/{schoolId}/classes/{classId}/baseline/attempts")
+    public ResponseEntity<?> createBaselineAttempt(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId,
+            @RequestBody BaselineDtos.CreateAttemptRequest request) {
+
+        Optional<SchoolAuthService.SchoolAuthContext> auth = schoolAuthService.resolveSchoolAuth(authorization);
+        if (auth.isEmpty() || !auth.get().schoolId().equals(schoolId)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new UserController.ErrorResponse("UNAUTHORIZED", "Valid school admin or teacher JWT required"));
+        }
+        SchoolAuthService.SchoolAuthContext ctx = auth.get();
+        if (!schoolService.canAccessClass(schoolId, classId, ctx.isTeacher() ? ctx.teacherId() : null)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new UserController.ErrorResponse("FORBIDDEN", "Class not found or access denied"));
+        }
+
+        // attemptNumber is max+1; a concurrent insert for the same roll hits the unique constraint -> retry.
+        for (int tries = 0; tries < 3; tries++) {
+            try {
+                BaselineDtos.Attempt created = baselineAttemptService.createAttempt(schoolId, classId, request);
+                return ResponseEntity.status(HttpStatus.CREATED).body(created);
+            } catch (IllegalArgumentException e) {
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                        .body(new UserController.ErrorResponse("BAD_REQUEST", e.getMessage()));
+            } catch (DataIntegrityViolationException e) {
+                log.warn("Baseline attempt insert conflict for class {} (try {}): {}", classId, tries + 1, e.getMessage());
+            }
+        }
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(new UserController.ErrorResponse("CONFLICT", "Could not allocate attempt number, please retry"));
+    }
+
+    /** Per-roll baseline summary for a class: attempt count, first and latest attempt. */
+    @GetMapping("/{schoolId}/classes/{classId}/baseline/summary")
+    public ResponseEntity<?> getBaselineSummary(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId) {
+
+        Optional<SchoolAuthService.SchoolAuthContext> auth = schoolAuthService.resolveSchoolAuth(authorization);
+        if (auth.isEmpty() || !auth.get().schoolId().equals(schoolId)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new UserController.ErrorResponse("UNAUTHORIZED", "Valid school admin or teacher JWT required"));
+        }
+        SchoolAuthService.SchoolAuthContext ctx = auth.get();
+        if (!schoolService.canAccessClass(schoolId, classId, ctx.isTeacher() ? ctx.teacherId() : null)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new UserController.ErrorResponse("FORBIDDEN", "Class not found or access denied"));
+        }
+
+        return ResponseEntity.ok(baselineAttemptService.getClassSummary(schoolId, classId));
+    }
+
+    /** All baseline attempts for one roll in a class, ordered by attemptNumber ascending (includes answers). */
+    @GetMapping("/{schoolId}/classes/{classId}/baseline/rolls/{rollNumber}/attempts")
+    public ResponseEntity<?> getBaselineRollAttempts(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID schoolId,
+            @PathVariable UUID classId,
+            @PathVariable String rollNumber) {
+
+        Optional<SchoolAuthService.SchoolAuthContext> auth = schoolAuthService.resolveSchoolAuth(authorization);
+        if (auth.isEmpty() || !auth.get().schoolId().equals(schoolId)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new UserController.ErrorResponse("UNAUTHORIZED", "Valid school admin or teacher JWT required"));
+        }
+        SchoolAuthService.SchoolAuthContext ctx = auth.get();
+        if (!schoolService.canAccessClass(schoolId, classId, ctx.isTeacher() ? ctx.teacherId() : null)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new UserController.ErrorResponse("FORBIDDEN", "Class not found or access denied"));
+        }
+
+        return ResponseEntity.ok(baselineAttemptService.getRollAttempts(classId, rollNumber));
     }
 }
